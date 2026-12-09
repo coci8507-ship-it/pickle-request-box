@@ -444,6 +444,7 @@
       var m = (e && e.message) ? e.message : '';
       if (m === 'file_too_large') return '파일이 너무 커서 보내지 못했어요. (10MB 이하)';
       if (m === 'file_save_failed') return '파일을 드라이브에 저장하지 못했어요. 서버 재배포·권한 승인이 필요합니다.';
+      if (m === 'file_not_saved') return '요청은 저장됐지만 파일은 저장되지 않았어요. Apps Script를 새 버전으로 재배포한 뒤 다시 보내 주세요.';
       if (m === 'bad_file' || m === 'empty_file') return '파일을 읽지 못했어요. 다시 선택해 주세요.';
       if (m === 'read_failed') return '파일을 읽지 못했어요. 다시 선택해 주세요.';
       if (m === 'bad_response' || m === 'network') return '서버 응답을 받지 못했어요. 잠시 후 다시 시도해 주세요.';
@@ -461,11 +462,22 @@
       }
       // 1) POST 로 저장 (응답 확인)
       return call('add', extra, true).then(function (data) {
-        if (data && data.ok) return data.items;
+        if (data && data.ok) {
+          // 파일을 보냈는데 서버가 파일 저장 결과를 돌려주지 않으면(예전 버전 배포) 그대로 알린다.
+          if (file && !(data.file && data.file.url)) throw new Error('file_not_saved');
+          return data.items;
+        }
         if (data && data.error === 'wrong_password') throw new Error('wrong_password');
         throw new Error((data && data.error) || 'server_error');
       }).catch(function (err) {
         if (err && err.message === 'wrong_password') throw err;
+        // 파일이 저장되지 않은 채 요청만 쌓인 경우: 목록을 새로 받아 보여 주고 안내
+        if (err && err.message === 'file_not_saved') {
+          return call('list').then(function (d) {
+            if (d && d.ok) { items = d.items.slice(); render(); }
+            throw err;
+          });
+        }
         // 2) 응답이 유실됐을 수 있으니 실제 저장 여부를 먼저 확인 (중복 방지)
         return call('list').then(function (d) {
           if (d && d.ok && lastIs(d.items)) return d.items;
