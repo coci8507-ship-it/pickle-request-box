@@ -12,6 +12,12 @@
  *      → 배포 → 나오는 "웹 앱 URL"(…/exec) 을 복사해 웹페이지 "연결 설정"에 넣는다.
  *   5) 코드를 고칠 때마다 배포 → 배포 관리 → 수정(연필) → 버전 "새 버전" → 배포.
  *
+ * 파일 첨부:
+ *   · 웹페이지가 보낸 파일(base64)을 Google 드라이브의 "피클 요청함 첨부파일" 폴더에 저장하고,
+ *     파일 링크를 시트 "요청목록"의 비고(4열)에 적는다.
+ *   · 처음 배포하거나 이 기능을 새로 넣은 뒤에는 Drive 권한 승인 화면이 한 번 뜬다.
+ *     (권한 승인 → 고급 → 이동 → 허용). 승인·재배포 없이는 파일 저장이 되지 않는다.
+ *
  * 보안:
  *   · 비밀번호 검사는 이 서버 코드에서만 한다. 웹페이지(GitHub 공개 파일)에는 비밀번호도,
  *     시트 ID도, 개인정보도 들어가지 않는다.
@@ -28,6 +34,11 @@ var HEADER = ['작성시각', '요청내용', '상태', '비고'];
 var TIMEZONE = 'Asia/Seoul';
 var MAX_CONTENT = 4000;
 var MAX_ITEMS = 500; // 웹페이지로 돌려줄 최근 항목 수
+
+// 첨부파일
+var ATTACH_FOLDER_NAME = '피클 요청함 첨부파일';
+var MAX_FILE_BYTES = 10 * 1024 * 1024;      // 10MB (웹페이지에서도 같은 값으로 먼저 검사한다)
+var MAX_FILE_BASE64 = Math.ceil(MAX_FILE_BYTES * 4 / 3) + 1024;
 
 /* ------------------------------------------------------------------ */
 /* 웹앱 진입점                                                          */
@@ -77,10 +88,27 @@ function handle_(req) {
     }
     if (action === 'add') {
       var content = String(req.content == null ? '' : req.content).trim();
+      var file = req.fileBase64 ? req.fileBase64 : '';
+      var fileName = String(req.fileName == null ? '' : req.fileName);
+      var mimeType = String(req.mimeType == null ? '' : req.mimeType) || 'application/octet-stream';
+
+      var attach = null;
+      if (file) {
+        attach = saveAttachment_(fileName, mimeType, String(file));
+        if (!attach.ok) return { ok: false, error: attach.error };
+        if (!content) content = '📎 ' + attach.name;
+      }
       if (!content) return { ok: false, error: 'empty_content' };
+
       if (content.length > MAX_CONTENT) content = content.slice(0, MAX_CONTENT);
-      addItem_(content);
-      return { ok: true, items: listItems_() };
+
+      var note = '';
+      if (attach) note = '📎 ' + attach.name + ' ' + attach.url;
+
+      addItem_(content, note);
+      var res = { ok: true, items: listItems_() };
+      if (attach) res.file = { name: attach.name, url: attach.url };
+      return res;
     }
     return { ok: false, error: 'unknown_action' };
   } catch (err) {
@@ -155,12 +183,12 @@ function listItems_() {
   return items;
 }
 
-function addItem_(content) {
+function addItem_(content, note) {
   var sh = getSheet_();
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    var row = [formatTime_(new Date()), content, '대기중', ''];
+    var row = [formatTime_(new Date()), content, '대기중', note || ''];
     sh.appendRow(row);
     var r = sh.getLastRow();
     sh.getRange(r, 1, 1, HEADER.length).setVerticalAlignment('top');
@@ -168,6 +196,62 @@ function addItem_(content) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* 첨부파일 저장 (Google 드라이브)                                      */
+/* ------------------------------------------------------------------ */
+
+function saveAttachment_(fileName, mimeType, base64) {
+  var name = cleanFileName_(fileName);
+  if (!name) name = 'attachment';
+
+  // data URL 형식(data:image/png;base64,....)으로 와도 받아 준다.
+  var b64 = base64.replace(/^data:[^;,]*(;[^,]*)?,/, '');
+  b64 = b64.replace(/[\r\n\t ]+/g, '');
+  if (!b64) return { ok: false, error: 'empty_file' };
+  if (b64.length > MAX_FILE_BASE64) return { ok: false, error: 'file_too_large' };
+
+  var bytes;
+  try {
+    bytes = Utilities.base64Decode(b64);
+  } catch (err) {
+    return { ok: false, error: 'bad_file' };
+  }
+  if (!bytes || !bytes.length) return { ok: false, error: 'empty_file' };
+  if (bytes.length > MAX_FILE_BYTES) return { ok: false, error: 'file_too_large' };
+
+  var stamped = Utilities.formatDate(new Date(), TIMEZONE, 'yyyyMMdd-HHmmss') + '_' + name;
+  var blob = Utilities.newBlob(bytes, mimeType, stamped);
+
+  var file;
+  try {
+    file = getAttachFolder_().createFile(blob);
+  } catch (err) {
+    // Drive 권한이 아직 승인되지 않았거나 저장에 실패한 경우
+    return { ok: false, error: 'file_save_failed' };
+  }
+  return { ok: true, name: name, id: file.getId(), url: file.getUrl() };
+}
+
+function getAttachFolder_() {
+  var it = DriveApp.getFoldersByName(ATTACH_FOLDER_NAME);
+  while (it.hasNext()) {
+    var f = it.next();
+    if (!f.isTrashed()) return f;
+  }
+  return DriveApp.createFolder(ATTACH_FOLDER_NAME);
+}
+
+function cleanFileName_(name) {
+  var s = String(name == null ? '' : name);
+  s = s.replace(/[\\\/\r\n\t]+/g, '_').replace(/^\.+/, '').trim();
+  if (s.length > 120) {
+    var dot = s.lastIndexOf('.');
+    var ext = (dot > 0 && s.length - dot <= 12) ? s.slice(dot) : '';
+    s = s.slice(0, 120 - ext.length) + ext;
+  }
+  return s;
 }
 
 function formatTime_(v) {
